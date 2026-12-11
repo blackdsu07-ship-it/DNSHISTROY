@@ -23,12 +23,18 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
-DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*(?:->|→|⇒)\s*(\d{4}-\d{2}-\d{2})")
+DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*(?:->|&gt;|→|⇒|>|–|—|\||,|to)?\s*(\d{4}-\d{2}-\d{2})")
+BLOCK_MARKERS = ("just a moment", "cf-chl", "attention required", "checking your browser",
+                 "cf-browser-verification", "challenge-platform", "enable javascript and cookies")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
 
 class Blocked(Exception):
     """dnshistory.org refused or challenged the request (usually Cloudflare)."""
+
+    def __init__(self, msg, meta=None):
+        super().__init__(msg)
+        self.meta = meta or {}
 
 
 def clean_domain(raw: str) -> str:
@@ -38,14 +44,22 @@ def clean_domain(raw: str) -> str:
     return d
 
 
-def fetch(url: str) -> str:
+def fetch(url: str):
+    """Returns (html, meta). Raises Blocked for Cloudflare-style refusals or challenge pages."""
     r = requests.get(url, headers=HEADERS, timeout=25)
     body = r.text or ""
-    challenged = "Just a moment" in body[:2000] or "cf-chl" in body[:5000]
-    if r.status_code in (403, 429, 503) or challenged:
-        raise Blocked(f"HTTP {r.status_code}")
+    soup = BeautifulSoup(body, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    visible = " ".join(soup.get_text(" ", strip=True).split())
+    meta = {"url": url, "status": r.status_code, "final_url": r.url, "chars": len(body),
+            "title": title, "snippet": visible[:400]}
+    head = body[:8000].lower()
+    if r.status_code in (403, 429, 503) or any(m in head for m in BLOCK_MARKERS):
+        raise Blocked(f"HTTP {r.status_code}", meta)
     r.raise_for_status()
-    return body
+    return body, meta
 
 
 def parse_current(html: str) -> dict:
@@ -69,28 +83,46 @@ def parse_current(html: str) -> dict:
     return out
 
 
-def parse_history(html: str, rtype: str) -> list:
-    """History: every record starts with 'YYYY-MM-DD -> YYYY-MM-DD' followed by its value."""
-    soup = BeautifulSoup(html, "html.parser")
-    text = "\n".join(p.get_text(" ", strip=True) for p in soup.find_all("p"))
+def _split_dates(text: str, rtype: str, limit: int = 500) -> list:
     matches = list(DATE_RE.finditer(text))
     rows = []
     for i, m in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        value = " ".join(text[m.end():end].split())
+        value = " ".join(text[m.end():end].split())[:limit]
         rows.append({"Type": rtype, "First seen": m.group(1), "Last seen": m.group(2), "Value": value})
+    return rows
+
+
+def parse_history(html: str, rtype: str) -> list:
+    """Each record starts with two dates (first seen / last seen) followed by its value.
+    Tries the <p> tags first (the original script's approach), then the whole page text
+    (tables, divs, lists) as a fallback."""
+    soup = BeautifulSoup(html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    rows = _split_dates("\n".join(p.get_text(" ", strip=True) for p in soup.find_all("p")), rtype)
+    if not rows:
+        rows = _split_dates(soup.get_text("\n", strip=True), rtype, limit=200)
     return rows
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def lookup(domain: str, types: tuple):
-    """Returns (current_records, history_rows). Cached for an hour to be gentle on the site."""
-    current = parse_current(fetch(f"{BASE}/dns-records/{domain}"))
+    """Returns (current_records, history_rows, diagnostics). Cached for an hour."""
+    diag = []
+    html, meta = fetch(f"{BASE}/dns-records/{domain}")
+    current = parse_current(html)
+    meta["parsed"] = sum(len(v) for v in current.values())
+    diag.append(meta)
     history = []
     for t in types:
         time.sleep(0.4)  # small pause between requests
-        history += parse_history(fetch(f"{BASE}/historical-dns-records/{t.lower()}/{domain}"), t)
-    return current, history
+        html, meta = fetch(f"{BASE}/historical-dns-records/{t.lower()}/{domain}")
+        rows = parse_history(html, t)
+        meta["parsed"] = len(rows)
+        diag.append(meta)
+        history += rows
+    return current, history, diag
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -144,11 +176,13 @@ if go:
     st.session_state["domain"] = domain
     st.session_state["types"] = tuple(types) or tuple(RECORD_TYPES)
     st.session_state.pop("error", None)
+    st.session_state.pop("diag", None)
     with st.spinner(f"Fetching records for {domain} ..."):
         try:
             st.session_state["result"] = lookup(domain, st.session_state["types"])
         except Blocked as e:
             st.session_state["result"] = None
+            st.session_state["diag"] = [e.meta] if e.meta else []
             st.session_state["error"] = f"dnshistory.org blocked the request ({e})."
         except Exception as e:
             st.session_state["result"] = None
@@ -167,7 +201,8 @@ if domain:
         )
 
     if result:
-        current, history = result
+        current, history, diag = result
+        st.session_state["diag"] = diag
         with tab_hist:
             if history:
                 df = pd.DataFrame(history)
@@ -179,8 +214,8 @@ if domain:
                 d1.download_button("Download .csv", df.to_csv(index=False), f"{domain}_history.csv", "text/csv")
                 d2.download_button("Download .txt", to_text(domain, current, history), f"{domain}_dns.txt")
             else:
-                st.info("No historical records were parsed. If you expected some, the site layout may "
-                        "have changed.")
+                st.info("No historical records were parsed. Open Diagnostics (below the tabs) to see what "
+                        "the site returned: a challenge page, an empty page or a different layout.")
         with tab_cur:
             shown = False
             for t in RECORD_TYPES:
@@ -192,6 +227,14 @@ if domain:
                             st.code(v, language=None)
             if not shown:
                 st.info("No current records were parsed from dnshistory.org for this domain.")
+
+    diag = st.session_state.get("diag")
+    if diag:
+        with st.expander("Diagnostics: what dnshistory.org sent back"):
+            st.caption("If nothing was parsed, this shows why. Copy it if you want help fixing the parser.")
+            st.dataframe(pd.DataFrame(diag)[[c for c in ["url", "status", "chars", "title", "parsed", "snippet"]
+                                             if c in pd.DataFrame(diag).columns]],
+                         width="stretch", hide_index=True)
 
     with tab_live:
         st.caption("Queried directly from DNS right now, not from history.")
